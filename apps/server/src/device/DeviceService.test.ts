@@ -3,6 +3,7 @@ import {
   DeviceId,
   DeviceOperationError,
   LOCAL_DEVICE_HOST_ID,
+  ProjectId,
   ThreadId,
   type DeviceSummary,
   type ServerSettings as Settings,
@@ -658,6 +659,37 @@ it.effect.each([
     expect((yield* service.state).sessions).toHaveLength(kept);
   }),
 );
+
+describe("project agent access", () => {
+  it.effect("lets a project override decide agent device access", () =>
+    Effect.gen(function* () {
+      const { service, settings } = yield* fixture();
+      const project = ProjectId.make("project-a");
+      const other = ProjectId.make("project-b");
+      yield* settings.updateSettings({ enableDeviceSupport: true });
+      yield* service.configure({ enabled: true });
+
+      // No override yet: the environment-wide setting applies.
+      expect(yield* service.agentReadinessIfSupported(undefined, project)).toBeNull();
+
+      // A project can turn agent access on by itself.
+      yield* settings.updateSettings({
+        projectSettingsOverrides: { [project]: { enableAgentDeviceAccess: true } },
+      });
+      expect(yield* service.agentReadinessIfSupported(undefined, project)).not.toBeNull();
+      expect(yield* service.agentReadinessIfSupported(undefined, other)).toBeNull();
+
+      // A project can turn it off while the environment allows it.
+      yield* settings.updateSettings({
+        enableAgentDeviceAccess: true,
+        projectSettingsOverrides: { [project]: { enableAgentDeviceAccess: false } },
+      });
+      expect(yield* service.agentReadinessIfSupported(undefined, project)).toBeNull();
+      expect(yield* service.agentReadinessIfSupported(undefined, other)).not.toBeNull();
+      expect(yield* service.agentReadinessIfSupported()).not.toBeNull();
+    }),
+  );
+});
 
 describe("device discovery after server restart", () => {
   it.effect("captures an explicit device before any client lists devices", () =>

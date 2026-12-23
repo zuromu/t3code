@@ -30,9 +30,11 @@ import {
   type DeviceHostSummary,
   LOCAL_DEVICE_HOST_ID,
   LOCAL_DEVICE_HOST_LABEL,
+  type ProjectId,
   type ThreadId,
 } from "@t3tools/contracts";
 import { extractPng } from "@t3tools/shared/png";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { SshCommandError } from "@t3tools/ssh/errors";
 import * as FileSystem from "effect/FileSystem";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
@@ -210,6 +212,7 @@ export class DeviceService extends Context.Service<
       threadId: ThreadId;
       hostId: DeviceHostId;
       deviceId: DeviceId;
+      projectId?: ProjectId | undefined;
     }) => Effect.Effect<
       {
         readonly agentDeviceId: string | null;
@@ -278,6 +281,7 @@ export class DeviceService extends Context.Service<
     ) => Effect.Effect<DeviceReadiness | null, DeviceError>;
     readonly agentReadinessIfSupported: (
       hostId?: DeviceHostId,
+      projectId?: ProjectId | undefined,
     ) => Effect.Effect<DeviceAgentReadiness | null, DeviceError>;
     readonly currentReadiness: (hostId?: DeviceHostId) => Effect.Effect<DeviceReadiness | null>;
     readonly sessionsForThread: (threadId: ThreadId) => Effect.Effect<ReadonlyArray<DeviceSession>>;
@@ -355,18 +359,21 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const settings = yield* ServerSettings.ServerSettingsService;
   const digest = yield* Digest.Digest;
   const lifecycleLock = yield* Semaphore.make(1);
-  const readDeviceSettings = settings.getSettings.pipe(
-    Effect.map((value) => ({
-      enabled: value.enableDeviceSupport,
-      agentAccessEnabled: value.enableAgentDeviceAccess,
-      onboardingCompleted: value.deviceOnboardingCompleted,
-    })),
-    Effect.mapError(
-      (cause) =>
-        new DeviceOperationError({ operation: "settings", reason: "settings_failed", cause }),
-    ),
-  );
-  const initialSettings = yield* readDeviceSettings;
+  const readDeviceSettings = (projectId?: ProjectId | undefined) =>
+    settings.getSettings.pipe(
+      Effect.map((value) => ({
+        enabled: value.enableDeviceSupport,
+        // Agent access can be turned on or off per project, so resolve it for the caller's project.
+        agentAccessEnabled: resolveProjectSettings(value, projectId ?? null).settings
+          .enableAgentDeviceAccess,
+        onboardingCompleted: value.deviceOnboardingCompleted,
+      })),
+      Effect.mapError(
+        (cause) =>
+          new DeviceOperationError({ operation: "settings", reason: "settings_failed", cause }),
+      ),
+    );
+  const initialSettings = yield* readDeviceSettings();
 
   const statePubSub = yield* PubSub.unbounded<DeviceServiceState>();
   const initialHosts = yield* Effect.forEach(hosts.values(), (host) => host.summary);
@@ -490,7 +497,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     lifecycleLock.withPermit(
       Effect.gen(function* () {
         if (
-          (yield* readDeviceSettings).enabled &&
+          (yield* readDeviceSettings()).enabled &&
           hosts.get(host.id) === host &&
           (listingRevisions.get(host.id) ?? 0) === startedAt
         ) {
@@ -591,7 +598,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const readinessIfSupported: DeviceService["Service"]["readinessIfSupported"] = Effect.fn(
     "DeviceService.readinessIfSupported",
   )(function* (hostId) {
-    if (!(yield* readDeviceSettings).enabled) return null;
+    if (!(yield* readDeviceSettings()).enabled) return null;
     const host = yield* resolveHost(hostId);
     const summary = yield* host.summary;
     if (summary.kind === "local" && !summary.platforms.some((platform) => platform.available))
@@ -600,9 +607,15 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   });
 
   const agentReadinessIfSupported: DeviceService["Service"]["agentReadinessIfSupported"] =
-    Effect.fn("DeviceService.agentReadinessIfSupported")(function* (hostId) {
+    Effect.fn("DeviceService.agentReadinessIfSupported")(function* (hostId, projectId) {
       const deviceSettings = yield* applySettings;
-      if (!deviceSettings.enabled || !deviceSettings.agentAccessEnabled) return null;
+      // The project's resolved setting decides agent access; the environment value applies
+      // without a project. Device support itself is environment-wide.
+      const agentAccessEnabled =
+        projectId === undefined
+          ? deviceSettings.agentAccessEnabled
+          : (yield* readDeviceSettings(projectId)).agentAccessEnabled;
+      if (!deviceSettings.enabled || !agentAccessEnabled) return null;
       const host = yield* resolveHost(hostId);
       const summary = yield* host.summary;
       if (summary.kind === "local" && !summary.platforms.some((platform) => platform.available))
@@ -680,7 +693,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     const hostSummaries = yield* Effect.forEach(hosts.values(), (host) => host.summary);
     return yield* lifecycleLock.withPermit(
       Effect.gen(function* () {
-        if (!(yield* readDeviceSettings).enabled || !host || hosts.get(ready.hostId) !== host)
+        if (!(yield* readDeviceSettings()).enabled || !host || hosts.get(ready.hostId) !== host)
           return (yield* SynchronizedRef.get(stateRef)).state;
         if (listingStart < (publishedListingStarts.get(ready.hostId) ?? 0))
           return (yield* SynchronizedRef.get(stateRef)).state;
@@ -736,7 +749,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
 
   let appliedSettings = initialSettings;
   const applySettings = Effect.gen(function* () {
-    const next = yield* readDeviceSettings;
+    const next = yield* readDeviceSettings();
     const previous = appliedSettings;
     if (
       previous.enabled === next.enabled &&
@@ -838,7 +851,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const retryHost: DeviceService["Service"]["retryHost"] = Effect.fn("DeviceService.retryHost")(
     function* (hostId) {
       const host = yield* resolveHost(hostId);
-      if (!(yield* readDeviceSettings).enabled) return (yield* SynchronizedRef.get(stateRef)).state;
+      if (!(yield* readDeviceSettings()).enabled)
+        return (yield* SynchronizedRef.get(stateRef)).state;
       let agentFailed = false;
       const startedAt = listingRevisions.get(hostId) ?? 0;
       yield* Effect.gen(function* () {
@@ -1076,7 +1090,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       };
       yield* lifecycleLock.withPermit(
         Effect.gen(function* () {
-          if (!(yield* readDeviceSettings).enabled)
+          if (!(yield* readDeviceSettings()).enabled)
             return yield* new DeviceHostUnavailableError({
               hostId: host.id,
               hostLabel: host.label,
@@ -1472,7 +1486,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       }),
       agentTarget: Effect.fn("DeviceService.agentTarget")(function* (input) {
         const host = yield* resolveHost(input.hostId);
-        const ready = yield* agentReadinessIfSupported(input.hostId);
+        const ready = yield* agentReadinessIfSupported(input.hostId, input.projectId);
         if (!ready)
           return yield* new DeviceHostUnavailableError({
             hostId: host.id,

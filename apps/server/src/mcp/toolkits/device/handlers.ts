@@ -325,6 +325,7 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* requireDeviceAccess;
       const devices = yield* DeviceService.DeviceService;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
       const state = yield* devices.list;
       if (state.hostStatus === "disabled") {
         return yield* new DeviceToolUnavailableError({
@@ -334,8 +335,14 @@ const handlers = {
       }
       const hostId = yield* resolveHostId(state.hosts, input.hostId);
       const target = yield* pickDevice(state, { ...input, hostId });
+      // Agent access can be set per project, so a thread that cannot be read keeps the
+      // environment-wide setting.
+      const projectId = yield* threads.getThreadShell(scope.thread.threadId).pipe(
+        Effect.map((thread) => thread?.projectId),
+        Effect.orElseSucceed(() => undefined),
+      );
       // Resolve consent and agent connectivity before booting or registering a session.
-      if (!(yield* devices.agentReadinessIfSupported(target.hostId))) {
+      if (!(yield* devices.agentReadinessIfSupported(target.hostId, projectId))) {
         return yield* new DeviceToolUnavailableError({
           reason:
             "Agent device access requires enabled device support, agent access, and an available simulator platform on this host.",
@@ -373,7 +380,7 @@ const handlers = {
         deviceId: session.deviceId,
       };
       const holders = yield* settleClaims(opened);
-      const agent = yield* devices.agentTarget(opened);
+      const agent = yield* devices.agentTarget({ ...opened, projectId });
       const hostKind = after.hosts.find((host) => host.id === device.hostId)?.kind;
       const targetArgs = [
         ...(agent.agentDeviceId === null
